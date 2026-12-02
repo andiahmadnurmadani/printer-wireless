@@ -86,7 +86,8 @@ type Server struct {
 	previewCache map[string]previewCacheEntry // hash → cached PDF path
 	previewMu    sync.Mutex
 	printerLocks sync.Map   // map[string]*sync.Mutex (Hardware Concurrency Lock)
-	hub          *ClientHub // Real-Time SSE Event Hub
+	errorPolicySet sync.Map // CUPS queue name → abort-job policy applied
+	hub         *ClientHub // Real-Time SSE Event Hub
 	bootTime     time.Time
 
 	dispatchMu sync.Mutex
@@ -227,6 +228,10 @@ func (s *Server) syncCupsJobStatus() {
 				s.finishJobTerminal(&j, "completed", "", 100, true)
 				continue
 			}
+			// Paper out / jam can surface as processing-stopped: still waiting, not failed.
+			if s.syncPrintingAlert(&j, p) {
+				continue
+			}
 			// Only fail if persistent fatal stop after grace period
 			elapsedSec := float64(time.Now().UnixMilli()-j.CreatedAt) / 1000.0
 			if elapsedSec < 4.0 {
@@ -244,13 +249,14 @@ func (s *Server) syncCupsJobStatus() {
 				s.finishJobTerminal(&j, "completed", "", 100, true)
 				continue
 			}
-			msg := "print failed in CUPS (aborted)"
-			if outcome.reasons != "" {
-				msg += ": " + outcome.reasons
-			}
-			s.finishJobTerminal(&j, "failed", msg, j.Progress, false)
+			s.finishJobTerminal(&j, "failed", abortedJobMessage(outcome.reasons), j.Progress, false)
 
 		case "pending", "held", "processing":
+			// Paper out / jam: the job waits in the printer. Tell the operator
+			// how to resume (power-cycling would abort it) and freeze progress.
+			if s.syncPrintingAlert(&j, p) {
+				continue
+			}
 			// Cosmetic time-based progress only. Completion is NEVER simulated:
 			// the job stays "printing" until CUPS reports a terminal state.
 			if prog := estimatedPrintProgress(&j); prog > j.Progress {
@@ -2030,6 +2036,7 @@ func (s *Server) dispatchPrintJob(jobID string, filePath string, req createJobRe
 	var cupsJobID int
 	var submitErr error
 	printerName := cupsPrinterName(p)
+	s.ensureAbortOnError(printerName)
 
 	if discovery.IsSSHURL(s.cfg.CUPSURL) {
 		userHost := s.cfg.CUPSSSH
